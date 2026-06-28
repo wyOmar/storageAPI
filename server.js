@@ -12,11 +12,9 @@ const app = express();
 const upload = multer({ storage: multer.memoryStorage() });
 const visionClient = new vision.ImageAnnotatorClient();
 
-// 1. CORS Lockdown & Body Parser
 app.use(cors({ origin: process.env.FRONTEND_URL }));
 app.use(express.json());
 
-// 2. The Bouncer (Requires master password)
 app.use((req, res, next) => {
     if (req.headers['x-api-key'] !== process.env.SECRET_API_KEY) {
         return res.status(401).json({ error: "ACCESS_DENIED." });
@@ -24,12 +22,10 @@ app.use((req, res, next) => {
     next();
 });
 
-// 3. Connect to MongoDB
 mongoose.connect(process.env.MONGO_URI)
     .then(() => console.log('DB_CONNECTED'))
     .catch(err => console.error('DB_ERROR:', err));
 
-// 4. Database Schemas
 const ImageSchema = new mongoose.Schema({
     key: String,
     thumbKey: String,
@@ -60,7 +56,6 @@ const NoteSchema = new mongoose.Schema({
 
 const Note = mongoose.model('Note', NoteSchema, 'vincentnotes');
 
-// 5. Configure MinIO connection
 const s3Client = new S3Client({
     region: 'us-east-1',
     endpoint: process.env.MINIO_ENDPOINT,
@@ -71,7 +66,6 @@ const s3Client = new S3Client({
     forcePathStyle: true
 });
 
-// 6. CRON: 14-Day Hard Delete Sweeper
 setInterval(async () => {
     const cutoff = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
     try {
@@ -160,47 +154,30 @@ app.put('/api/notes/:id', async (req, res) => {
     }
 });
 
-// POST Upload Image with Google Vision Integration
+// POST Upload Image (Instant MinIO + Detached Vision)
 app.post('/api/notes/:id/images', upload.single('image'), async (req, res) => {
     try {
-        const note = await Note.findById(req.params.id);
-        if (!note) return res.status(404).json({ error: 'NOTE_NOT_FOUND' });
+        let note;
+        if (req.params.id === 'global') {
+            note = await Note.findOne({ title: '__GLOBAL_MEDIA__' });
+            if (!note) {
+                note = new Note({ title: '__GLOBAL_MEDIA__', content: 'SYSTEM_FOLDER' });
+                await note.save();
+            }
+        } else {
+            note = await Note.findById(req.params.id);
+            if (!note) return res.status(404).json({ error: 'NOTE_NOT_FOUND' });
+        }
 
         const baseFilename = `${Date.now()}-${req.file.originalname.replace(/\s+/g, '-')}`;
         const imageKey = `raw-${baseFilename}`;
         const thumbKey = `thumb-${baseFilename}`;
 
-        // 1. Google Vision API Call (in memory)
-        let visionData = {};
-        try {
-            const [visionResult] = await visionClient.annotateImage({
-                image: { content: req.file.buffer },
-                features: [
-                    { type: 'LABEL_DETECTION' },
-                    { type: 'TEXT_DETECTION' },
-                    { type: 'WEB_DETECTION' },
-                    { type: 'OBJECT_LOCALIZATION' }
-                ]
-            });
-
-            visionData = {
-                labels: visionResult.labelAnnotations?.filter(l => l.score >= 0.7).map(l => `${l.description} (${l.score.toFixed(2)})`) || [],
-                text: visionResult.fullTextAnnotation?.text || '',
-                webGuesses: visionResult.webDetection?.bestGuessLabels?.map(g => g.label) || [],
-                webEntities: visionResult.webDetection?.webEntities?.filter(w => w.score >= 0.7 && w.description).map(w => `${w.description} (${w.score.toFixed(2)})`) || [],
-                objects: visionResult.localizedObjectAnnotations?.filter(o => o.score >= 0.7).map(o => `${o.name} (${o.score.toFixed(2)})`) || []
-            };
-        } catch (visionErr) {
-            console.error("VISION_API_FAULT:", visionErr);
-        }
-
-        // 2. Thumbnail Generation
         const thumbBuffer = await sharp(req.file.buffer)
             .resize({ width: 400 })
             .jpeg({ quality: 80 })
             .toBuffer();
 
-        // 3. Upload to MinIO
         await Promise.all([
             s3Client.send(new PutObjectCommand({ Bucket: process.env.BUCKET_NAME, Key: imageKey, Body: req.file.buffer, ContentType: req.file.mimetype })),
             s3Client.send(new PutObjectCommand({ Bucket: process.env.BUCKET_NAME, Key: thumbKey, Body: thumbBuffer, ContentType: 'image/jpeg' }))
@@ -214,8 +191,7 @@ app.post('/api/notes/:id/images', upload.single('image'), async (req, res) => {
             thumbKey: thumbKey,
             sizeBytes: req.file.size,
             width: dimensions.width,
-            height: dimensions.height,
-            visionData: visionData // Store our extracted data
+            height: dimensions.height
         };
 
         note.images.push(newImageData);
@@ -229,7 +205,43 @@ app.post('/api/notes/:id/images', upload.single('image'), async (req, res) => {
             getSignedUrl(s3Client, new GetObjectCommand({ Bucket: process.env.BUCKET_NAME, Key: thumbKey }), { expiresIn: 900 })
         ]);
 
+        // INSTANT RESPONSE TO FRONTEND
         res.status(201).json({ ...savedImage.toObject(), url, thumbUrl });
+
+        // DETACHED ASYNC VISION API
+        (async () => {
+            try {
+                const [visionResult] = await visionClient.annotateImage({
+                    image: { content: req.file.buffer },
+                    features: [
+                        { type: 'LABEL_DETECTION' },
+                        { type: 'TEXT_DETECTION' },
+                        { type: 'WEB_DETECTION' },
+                        { type: 'OBJECT_LOCALIZATION' }
+                    ]
+                });
+
+                const visionData = {
+                    labels: visionResult.labelAnnotations?.filter(l => l.score >= 0.7).map(l => `${l.description} (${l.score.toFixed(2)})`) || [],
+                    text: visionResult.fullTextAnnotation?.text || '',
+                    webGuesses: visionResult.webDetection?.bestGuessLabels?.map(g => g.label) || [],
+                    webEntities: visionResult.webDetection?.webEntities?.filter(w => w.score >= 0.7 && w.description).map(w => `${w.description} (${w.score.toFixed(2)})`) || [],
+                    objects: visionResult.localizedObjectAnnotations?.filter(o => o.score >= 0.7).map(o => `${o.name} (${o.score.toFixed(2)})`) || []
+                };
+
+                const targetNote = await Note.findById(note._id);
+                if (targetNote) {
+                    const targetImage = targetNote.images.id(savedImage._id);
+                    if (targetImage) {
+                        targetImage.visionData = visionData;
+                        await targetNote.save();
+                    }
+                }
+            } catch (err) {
+                console.error("BACKGROUND_VISION_FAULT:", err);
+            }
+        })();
+
     } catch (err) {
         console.error(err);
         res.status(500).json({ error: 'UPLOAD_FAULT' });
