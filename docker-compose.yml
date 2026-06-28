@@ -1,19 +1,31 @@
-version: '3.8'
-
 services:
   minio:
     image: quay.io/minio/minio:latest
     container_name: minio-storage
-    # Notice we removed the "ports" section. Caddy will route to it internally, keeping it secure!
     environment:
-      - MINIO_ROOT_USER=your_admin_username
-      - MINIO_ROOT_PASSWORD=your_secure_password
-      # These two URLs are critical when MinIO is behind a reverse proxy like Caddy
-      - MINIO_SERVER_URL=https://s3.vincentchan.uk 
+      - MINIO_ROOT_USER=${MINIO_USER}
+      - MINIO_ROOT_PASSWORD=${MINIO_PASSWORD}
+      - MINIO_SERVER_URL=https://s3.vincentchan.uk
       - MINIO_BROWSER_REDIRECT_URL=https://console.vincentchan.uk
     volumes:
-      - ./data:/data
+      - ./minio_data:/data
     command: server /data --console-address ":9001"
+    restart: unless-stopped
+    networks:
+      - caddy_net
+
+  api:
+    build: .
+    container_name: notes-api
+    environment:
+      - PORT=3000
+      - MONGO_URI=${MONGO_URI}
+      - MINIO_ENDPOINT=https://s3.vincentchan.uk
+      - MINIO_ACCESS_KEY=${MINIO_USER}
+      - MINIO_SECRET_KEY=${MINIO_PASSWORD}
+      - BUCKET_NAME=notes-images
+      - SECRET_API_KEY=${SECRET_API_KEY}
+      - FRONTEND_URL=${FRONTEND_URL}
     restart: unless-stopped
     networks:
       - caddy_net
@@ -21,4 +33,4 @@ services:
 networks:
   caddy_net:
     external: true
-    name: locallinkwebrtc_default # Connects to your existing Caddy network
+    name: locallinkwebrtc_default
