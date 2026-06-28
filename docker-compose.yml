@@ -26,6 +26,9 @@ services:
       - BUCKET_NAME=notes-images
       - SECRET_API_KEY=${SECRET_API_KEY}
       - FRONTEND_URL=${FRONTEND_URL}
+      - GOOGLE_APPLICATION_CREDENTIALS=/app/gcp-key.json
+    volumes:
+      - ./gcp-key.json:/app/gcp-key.json:ro
     restart: unless-stopped
     networks:
       - caddy_net

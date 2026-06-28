@@ -6,9 +6,11 @@ const sharp = require('sharp');
 const sizeOf = require('image-size');
 const { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+const vision = require('@google-cloud/vision');
 
 const app = express();
 const upload = multer({ storage: multer.memoryStorage() });
+const visionClient = new vision.ImageAnnotatorClient();
 
 // 1. CORS Lockdown & Body Parser
 app.use(cors({ origin: process.env.FRONTEND_URL }));
@@ -29,14 +31,21 @@ mongoose.connect(process.env.MONGO_URI)
 
 // 4. Database Schemas
 const ImageSchema = new mongoose.Schema({
-    key: String,       // High-res original
-    thumbKey: String,  // Low-res thumbnail for gallery
+    key: String,
+    thumbKey: String,
     uploadDate: { type: Date, default: Date.now },
     sizeBytes: Number,
     width: Number,
     height: Number,
     isDeleted: { type: Boolean, default: false },
-    deletedAt: Date
+    deletedAt: Date,
+    visionData: {
+        labels: [String],
+        text: String,
+        webGuesses: [String],
+        webEntities: [String],
+        objects: [String]
+    }
 });
 
 const NoteSchema = new mongoose.Schema({
@@ -62,11 +71,10 @@ const s3Client = new S3Client({
     forcePathStyle: true
 });
 
-// 6. CRON: 14-Day Hard Delete Sweeper (Runs every 12 hours)
+// 6. CRON: 14-Day Hard Delete Sweeper
 setInterval(async () => {
     const cutoff = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
     try {
-        // A. Delete entirely expired notes and their images
         const expiredNotes = await Note.find({ isDeleted: true, deletedAt: { $lte: cutoff } });
         for (let note of expiredNotes) {
             for (let img of note.images) {
@@ -76,7 +84,6 @@ setInterval(async () => {
             await Note.findByIdAndDelete(note._id);
         }
         
-        // B. Delete expired individual images from active notes
         const activeNotes = await Note.find({ "images.isDeleted": true, "images.deletedAt": { $lte: cutoff } });
         for (let note of activeNotes) {
             const imagesToDelete = note.images.filter(i => i.isDeleted && i.deletedAt <= cutoff);
@@ -96,7 +103,6 @@ setInterval(async () => {
 // API ROUTES
 // ==========================================
 
-// GET All Notes (Returns both high-res and thumb URLs)
 app.get('/api/notes', async (req, res) => {
     try {
         const isTrash = req.query.trash === 'true';
@@ -121,7 +127,6 @@ app.get('/api/notes', async (req, res) => {
     }
 });
 
-// POST New Empty Note
 app.post('/api/notes', async (req, res) => {
     try {
         const newNote = new Note({ title: "UNTITLED", content: "" });
@@ -132,7 +137,6 @@ app.post('/api/notes', async (req, res) => {
     }
 });
 
-// PUT Auto-Save Note text & restore/soft-delete
 app.put('/api/notes/:id', async (req, res) => {
     try {
         const { title, content, isDeleted, restore } = req.body;
@@ -156,7 +160,7 @@ app.put('/api/notes/:id', async (req, res) => {
     }
 });
 
-// POST Upload Image (Sharp Compression)
+// POST Upload Image with Google Vision Integration
 app.post('/api/notes/:id/images', upload.single('image'), async (req, res) => {
     try {
         const note = await Note.findById(req.params.id);
@@ -166,13 +170,37 @@ app.post('/api/notes/:id/images', upload.single('image'), async (req, res) => {
         const imageKey = `raw-${baseFilename}`;
         const thumbKey = `thumb-${baseFilename}`;
 
-        // Create Thumbnail via Sharp (Resized to 400px wide, auto height, optimized JPEG)
+        // 1. Google Vision API Call (in memory)
+        let visionData = {};
+        try {
+            const [visionResult] = await visionClient.annotateImage({
+                image: { content: req.file.buffer },
+                features: [
+                    { type: 'LABEL_DETECTION' },
+                    { type: 'TEXT_DETECTION' },
+                    { type: 'WEB_DETECTION' },
+                    { type: 'OBJECT_LOCALIZATION' }
+                ]
+            });
+
+            visionData = {
+                labels: visionResult.labelAnnotations?.filter(l => l.score >= 0.7).map(l => `${l.description} (${l.score.toFixed(2)})`) || [],
+                text: visionResult.fullTextAnnotation?.text || '',
+                webGuesses: visionResult.webDetection?.bestGuessLabels?.map(g => g.label) || [],
+                webEntities: visionResult.webDetection?.webEntities?.filter(w => w.score >= 0.7 && w.description).map(w => `${w.description} (${w.score.toFixed(2)})`) || [],
+                objects: visionResult.localizedObjectAnnotations?.filter(o => o.score >= 0.7).map(o => `${o.name} (${o.score.toFixed(2)})`) || []
+            };
+        } catch (visionErr) {
+            console.error("VISION_API_FAULT:", visionErr);
+        }
+
+        // 2. Thumbnail Generation
         const thumbBuffer = await sharp(req.file.buffer)
             .resize({ width: 400 })
             .jpeg({ quality: 80 })
             .toBuffer();
 
-        // Upload BOTH to MinIO concurrently
+        // 3. Upload to MinIO
         await Promise.all([
             s3Client.send(new PutObjectCommand({ Bucket: process.env.BUCKET_NAME, Key: imageKey, Body: req.file.buffer, ContentType: req.file.mimetype })),
             s3Client.send(new PutObjectCommand({ Bucket: process.env.BUCKET_NAME, Key: thumbKey, Body: thumbBuffer, ContentType: 'image/jpeg' }))
@@ -186,7 +214,8 @@ app.post('/api/notes/:id/images', upload.single('image'), async (req, res) => {
             thumbKey: thumbKey,
             sizeBytes: req.file.size,
             width: dimensions.width,
-            height: dimensions.height
+            height: dimensions.height,
+            visionData: visionData // Store our extracted data
         };
 
         note.images.push(newImageData);
@@ -195,7 +224,6 @@ app.post('/api/notes/:id/images', upload.single('image'), async (req, res) => {
 
         const savedImage = note.images[note.images.length - 1];
 
-        // Generate immediate return URLs
         const [url, thumbUrl] = await Promise.all([
             getSignedUrl(s3Client, new GetObjectCommand({ Bucket: process.env.BUCKET_NAME, Key: imageKey }), { expiresIn: 900 }),
             getSignedUrl(s3Client, new GetObjectCommand({ Bucket: process.env.BUCKET_NAME, Key: thumbKey }), { expiresIn: 900 })
@@ -208,7 +236,6 @@ app.post('/api/notes/:id/images', upload.single('image'), async (req, res) => {
     }
 });
 
-// DELETE Note or Image (Soft / Hard Delete logic)
 app.delete('/api/notes/:id', async (req, res) => {
     try {
         const { imageId, force } = req.query;
