@@ -166,14 +166,20 @@ app.post('/api/notes/:id/images', upload.single('image'), async (req, res) => {
             height: dimensions.height
         };
 
+        // Save first to generate the MongoDB _id
         note.images.push(newImageData);
         note.updatedAt = Date.now();
         await note.save();
 
+        // Grab the exact image object that was just saved (with its new _id)
+        const savedImage = note.images[note.images.length - 1];
+
         // Get URL immediately to render without reload
         const url = await getSignedUrl(s3Client, new GetObjectCommand({ Bucket: process.env.BUCKET_NAME, Key: imageKey }), { expiresIn: 900 });
-        res.status(201).json({ ...newImageData, url });
+        
+        res.status(201).json({ ...savedImage.toObject(), url });
     } catch (err) {
+        console.error(err);
         res.status(500).json({ error: 'UPLOAD_FAULT' });
     }
 });
